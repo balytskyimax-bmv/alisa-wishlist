@@ -7,7 +7,7 @@ import time
 from datetime import datetime, date, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
-from config import DATA_URL, TARGET_GROUP, TARGET_REGION
+from config import DATA_URL, DATA_FALLBACK_URLS, TARGET_GROUP, TARGET_REGION
 
 logger = logging.getLogger(__name__)
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
@@ -219,41 +219,49 @@ def get_current_power_status(
     }
 
 class DtekService:
-    def __init__(self, data_url: str = DATA_URL, group: str = TARGET_GROUP):
+    def __init__(
+        self,
+        data_url: str = DATA_URL,
+        group: str = TARGET_GROUP,
+        fallback_urls: list[str] | None = None,
+    ):
         self.data_url = data_url
+        self.fallback_urls = fallback_urls if fallback_urls is not None else list(DATA_FALLBACK_URLS)
         self.group = group
         self._last_data: dict[str, Any] | None = None
         self._last_fetch_time: float = 0
 
     async def fetch_data(self, force: bool = False) -> dict[str, Any] | None:
-        """Fetch raw JSON from upstream repository with cache headers."""
+        """Fetch raw JSON from upstream repository (with automatic mirror fallbacks)."""
         now = time.time()
         # Cache for 60 seconds unless forced
         if not force and self._last_data and (now - self._last_fetch_time < 60):
             return self._last_data
 
-        cache_buster_url = f"{self.data_url}?_cb={int(now)}"
+        urls_to_try = [self.data_url] + [u for u in self.fallback_urls if u != self.data_url]
         headers = {
             "User-Agent": "Mozilla/5.0 (compatible; DtekLightBot/1.0)",
             "Accept": "application/json"
         }
 
-        try:
-            timeout = aiohttp.ClientTimeout(total=15)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(cache_buster_url, headers=headers) as response:
-                    if response.status == 200:
-                        data = await response.json(content_type=None)
-                        self._last_data = data
-                        self._last_fetch_time = now
-                        logger.info("Successfully fetched DTEK outage data.")
-                        return data
-                    else:
-                        logger.warning(f"Failed to fetch DTEK data, HTTP status: {response.status}")
-                        return self._last_data
-        except Exception as e:
-            logger.error(f"Error fetching DTEK data: {e}")
-            return self._last_data
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            for base_url in urls_to_try:
+                cache_buster_url = f"{base_url}?_cb={int(now)}"
+                try:
+                    async with session.get(cache_buster_url, headers=headers) as response:
+                        if response.status == 200:
+                            data = await response.json(content_type=None)
+                            self._last_data = data
+                            self._last_fetch_time = now
+                            logger.info(f"Successfully fetched DTEK outage data from {base_url}.")
+                            return data
+                        else:
+                            logger.warning(f"Failed to fetch DTEK data from {base_url}, HTTP status: {response.status}")
+                except Exception as e:
+                    logger.error(f"Error fetching DTEK data from {base_url}: {e}")
+
+        return self._last_data
 
     async def get_all_schedules(self, force: bool = False) -> tuple[str, list[dict[str, Any]]]:
         """

@@ -29,7 +29,11 @@ SEND_IMAGE_WITH_ALERT = os.getenv("SEND_IMAGE_WITH_ALERT", "true").lower() in ("
 # Database Path
 DB_PATH = str(BASE_DIR / os.getenv("DTEK_DB_PATH", "dtek_bot.db"))
 
-# Data URLs
-DATA_URL = f"https://raw.githubusercontent.com/Baskerville42/outage-data-ua/main/data/{TARGET_REGION}.json"
+# Data URLs (primary + fallbacks)
+DATA_URL = f"https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data/{TARGET_REGION}.json"
+DATA_FALLBACK_URLS = [
+    f"https://cdn.jsdelivr.net/gh/uapowerguardkit/outage-data-ua@main/data/{TARGET_REGION}.json",
+    f"https://raw.githubusercontent.com/Baskerville42/outage-data-ua/main/data/{TARGET_REGION}.json",
+]
 group_num = TARGET_GROUP.replace("GPV", "").replace(".", "-").lower()
-IMAGE_URL = f"https://raw.githubusercontent.com/Baskerville42/outage-data-ua/main/images/{TARGET_REGION}/gpv-{group_num}.png"
+IMAGE_URL = f"https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/images/{TARGET_REGION}/gpv-{group_num}.png"

@@ -1445,12 +1445,12 @@ def start_cloud_bot_services():
                 },
             )
             print(f"[PARTY BOT] Registered 24/7 Cloud Webhook at {webhook_url}: {res}", flush=True)
-            # Keep-alive self-ping every 8 minutes so Render instance stays warm 24/7
+            # Keep-alive self-ping every 5 minutes so Render instance stays warm 24/7
             while True:
-                time.sleep(480)
+                time.sleep(300)
                 try:
                     req = urllib.request.Request(
-                        f"{RENDER_URL}/api/gifts",
+                        f"{RENDER_URL}/health",
                         headers={"User-Agent": "AlisaKeepAlive/1.0"},
                     )
                     with urllib.request.urlopen(req, timeout=10):
