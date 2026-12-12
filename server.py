@@ -336,6 +336,28 @@ class WishlistHandler(http.server.SimpleHTTPRequestHandler):
             self.wfile.write(b'{"ok":true}')
             threading.Thread(target=party_bot_cloud.handle_update, args=(data,), daemon=True).start()
 
+        elif parsed.path == "/api/budget-webhook":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+            threading.Thread(
+                target=_forward_webhook_async,
+                args=("family_budget_bot", 8081, body),
+                daemon=True,
+            ).start()
+
+        elif parsed.path == "/api/dtek-webhook":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+            threading.Thread(
+                target=_forward_webhook_async,
+                args=("dtek_bot", 8082, body),
+                daemon=True,
+            ).start()
+
         else:
             self.send_response(404)
             self.end_headers()
@@ -450,6 +472,26 @@ def _supervise_bot(name: str, script_path: str, cwd: str, extra_env=None):
     t.start()
 
 
+def _forward_webhook_async(bot_name: str, internal_port: int, raw_body: bytes):
+    """Forwards a Telegram webhook update to the local bot's internal aiohttp server."""
+    url = f"http://127.0.0.1:{internal_port}/webhook"
+    for attempt in range(4):
+        try:
+            req = urllib.request.Request(
+                url,
+                data=raw_body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15):
+                return
+        except Exception as e:
+            if attempt < 3:
+                time.sleep(2)
+            else:
+                print(f"[WEBHOOK:{bot_name}] Failed to forward update after retries: {e}", flush=True)
+
+
 def start_family_bots_daemon():
     """Starts Family Budget Bot and DTEK Light Bot as independent supervised processes."""
     family_bots_dir = os.path.join(BASE_DIR, "family_bots")
@@ -457,16 +499,26 @@ def start_family_bots_daemon():
     dtek_dir = os.path.join(family_bots_dir, "dtek_bot")
     dtek_script = os.path.join(dtek_dir, "bot.py")
 
+    render_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+    budget_env = {"DISABLE_DTEK_COMPANION": "1"}
+    dtek_env = {}
+    if render_url:
+        budget_env["INTERNAL_WEBHOOK_PORT"] = "8081"
+        budget_env["WEBHOOK_URL"] = f"{render_url}/api/budget-webhook"
+        dtek_env["INTERNAL_WEBHOOK_PORT"] = "8082"
+        dtek_env["WEBHOOK_URL"] = f"{render_url}/api/dtek-webhook"
+
     _supervise_bot(
         "family_budget_bot",
         budget_script,
         family_bots_dir,
-        extra_env={"DISABLE_DTEK_COMPANION": "1"},
+        extra_env=budget_env,
     )
     _supervise_bot(
         "dtek_bot",
         dtek_script,
         dtek_dir,
+        extra_env=dtek_env,
     )
 
 

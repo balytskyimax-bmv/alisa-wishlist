@@ -516,6 +516,47 @@ async def start_web_server() -> web.AppRunner | None:
 
 # ----------------- Main Entrypoint -----------------
 
+async def run_internal_webhook_server(webhook_url: str, internal_port: int) -> None:
+    async def handle_webhook(request: web.Request) -> web.Response:
+        try:
+            payload = await request.json()
+        except Exception as e:
+            logger.warning(f"Invalid DTEK webhook JSON: {e}")
+            return web.Response(status=400, text="bad json")
+
+        async def _process() -> None:
+            try:
+                await dp.feed_raw_update(bot, payload)
+            except Exception as err:
+                logger.error(f"Error processing DTEK webhook update: {err}", exc_info=True)
+
+        asyncio.create_task(_process())
+        return web.json_response({"ok": True})
+
+    app = web.Application()
+    app.router.add_post("/webhook", handle_webhook)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", internal_port)
+    await site.start()
+    logger.info(f"Internal DTEK webhook server listening on 127.0.0.1:{internal_port}")
+
+    try:
+        while True:
+            try:
+                await bot.set_webhook(
+                    url=webhook_url,
+                    allowed_updates=["message", "callback_query"],
+                    drop_pending_updates=False,
+                )
+                logger.info(f"Telegram DTEK webhook active at {webhook_url}")
+            except Exception as e:
+                logger.warning(f"Failed to register DTEK webhook {webhook_url}: {e}")
+            await asyncio.sleep(21600)  # Re-verify every 6 hours
+    finally:
+        await runner.cleanup()
+
+
 async def main() -> None:
     logger.info("Initializing database...")
     await init_db()
@@ -529,16 +570,23 @@ async def main() -> None:
     # Start health check server if PORT is provided (Render.com)
     web_runner = await start_web_server()
 
-    logger.info("Starting Telegram bot polling...")
+    webhook_url = os.getenv("WEBHOOK_URL", "").strip()
+    internal_port = int(os.getenv("INTERNAL_WEBHOOK_PORT", "0"))
+
     try:
-        while True:
-            try:
-                await dp.start_polling(bot)
-            except Exception as poll_err:
-                logger.warning(f"DTEK bot polling error: {poll_err}. Waiting 30s before retry...")
-                await asyncio.sleep(30)
-            else:
-                break
+        if webhook_url and internal_port > 0:
+            logger.info("Starting DTEK bot in conflict-free WEBHOOK mode...")
+            await run_internal_webhook_server(webhook_url, internal_port)
+        else:
+            logger.info("Starting Telegram bot polling...")
+            while True:
+                try:
+                    await dp.start_polling(bot)
+                except Exception as poll_err:
+                    logger.warning(f"DTEK bot polling error: {poll_err}. Waiting 30s before retry...")
+                    await asyncio.sleep(30)
+                else:
+                    break
     finally:
         monitor_task.cancel()
         if web_runner:

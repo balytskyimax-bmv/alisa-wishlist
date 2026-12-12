@@ -1268,6 +1268,47 @@ async def start_web_server():
         logger.info(f"Cloud healthcheck web server started on port {port}")
 
 
+async def run_internal_webhook_server(webhook_url: str, internal_port: int):
+    async def handle_webhook(request: web.Request) -> web.Response:
+        try:
+            payload = await request.json()
+        except Exception as e:
+            logger.warning(f"Invalid webhook JSON: {e}")
+            return web.Response(status=400, text="bad json")
+
+        async def _process():
+            try:
+                await dp.feed_raw_update(bot, payload)
+            except Exception as err:
+                logger.error(f"Error processing budget webhook update: {err}", exc_info=True)
+
+        asyncio.create_task(_process())
+        return web.json_response({"ok": True})
+
+    app = web.Application()
+    app.router.add_post("/webhook", handle_webhook)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", internal_port)
+    await site.start()
+    logger.info(f"Internal budget webhook server listening on 127.0.0.1:{internal_port}")
+
+    try:
+        while True:
+            try:
+                await bot.set_webhook(
+                    url=webhook_url,
+                    allowed_updates=["message", "callback_query"],
+                    drop_pending_updates=False,
+                )
+                logger.info(f"Telegram webhook active at {webhook_url}")
+            except Exception as e:
+                logger.warning(f"Failed to register webhook {webhook_url}: {e}")
+            await asyncio.sleep(21600)  # Re-verify every 6 hours
+    finally:
+        await runner.cleanup()
+
+
 async def main():
     if not config.BOT_TOKEN:
         logger.error("BOT_TOKEN is not set!")
@@ -1283,6 +1324,14 @@ async def main():
     asyncio.create_task(periodic_backup_worker(bot))
     if os.getenv("DISABLE_DTEK_COMPANION", "0") != "1":
         asyncio.create_task(run_dtek_companion_bot())
+
+    webhook_url = os.getenv("WEBHOOK_URL", "").strip()
+    internal_port = int(os.getenv("INTERNAL_WEBHOOK_PORT", "0"))
+    if webhook_url and internal_port > 0:
+        logger.info("Bot starting in conflict-free WEBHOOK mode...")
+        await run_internal_webhook_server(webhook_url, internal_port)
+        return
+
     logger.info("Bot starting polling...")
     
     # Resilient polling loop that handles network drops/sleep smoothly
