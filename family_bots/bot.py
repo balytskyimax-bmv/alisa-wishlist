@@ -1281,7 +1281,8 @@ async def main():
 
     await start_web_server()
     asyncio.create_task(periodic_backup_worker(bot))
-    asyncio.create_task(run_dtek_companion_bot())
+    if os.getenv("DISABLE_DTEK_COMPANION", "0") != "1":
+        asyncio.create_task(run_dtek_companion_bot())
     logger.info("Bot starting polling...")
     
     # Resilient polling loop that handles network drops/sleep smoothly

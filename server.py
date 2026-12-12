@@ -166,6 +166,18 @@ class WishlistHandler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=PUBLIC_DIR, **kwargs)
 
+    def do_HEAD(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path in ("/health", "/api/gifts", "/api/sync"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+            self.end_headers()
+            return
+        if parsed.path == "/" or parsed.path == "":
+            self.path = "/index.html"
+        return super().do_HEAD()
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/api/gifts":
@@ -184,8 +196,10 @@ class WishlistHandler(http.server.SimpleHTTPRequestHandler):
         elif parsed.path == "/health":
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
             self.end_headers()
-            self.wfile.write(b'{"status":"ok","services":["wishlist","party_bot","family_budget_bot","dtek_bot"]}')
+            payload = get_health_payload()
+            self.wfile.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
         elif parsed.path == "/" or parsed.path == "":
             self.path = "/index.html"
             return super().do_GET()
@@ -326,41 +340,147 @@ class WishlistHandler(http.server.SimpleHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
 
-def start_family_bots_daemon():
-    """Starts the Family Budget Bot & DTEK Light Bot supervisor in a background worker."""
+import collections
+import re
+
+_BOT_STATE_LOCK = threading.Lock()
+_BOT_STATES = {}
+_SERVER_STARTED_AT = time.time()
+
+
+def _redact_secrets(line: str) -> str:
+    line = re.sub(r"\b\d{8,}:[A-Za-z0-9_-]{20,}\b", "<REDACTED_TOKEN>", line)
+    line = re.sub(r"postgres(?:ql)?://[^\s\"']+", "<REDACTED_DB_URL>", line)
+    return line
+
+
+def get_health_payload():
+    with _BOT_STATE_LOCK:
+        bots_snapshot = {}
+        for name, st in _BOT_STATES.items():
+            bots_snapshot[name] = {
+                "running": st["running"],
+                "pid": st["pid"],
+                "restarts": st["restarts"],
+                "last_exit_code": st["last_exit_code"],
+                "started_at": st["started_at"],
+                "recent_logs": list(st["logs"]),
+            }
+    return {
+        "status": "ok",
+        "uptime_sec": int(time.time() - _SERVER_STARTED_AT),
+        "services": ["wishlist", "party_bot", "family_budget_bot", "dtek_bot"],
+        "bots": bots_snapshot,
+    }
+
+
+def _supervise_bot(name: str, script_path: str, cwd: str, extra_env=None):
+    """Supervises a bot subprocess independently and tracks live health/logs."""
     import subprocess
     import sys
 
-    family_bots_dir = os.path.join(BASE_DIR, "family_bots")
-    bot_script = os.path.join(family_bots_dir, "bot.py")
-    if not os.path.exists(bot_script):
-        print(f"[SUPERVISOR] family_bots/bot.py not found at {bot_script}")
+    if not os.path.exists(script_path):
+        print(f"[SUPERVISOR:{name}] Script not found at {script_path}", flush=True)
         return
+
+    with _BOT_STATE_LOCK:
+        _BOT_STATES[name] = {
+            "running": False,
+            "pid": None,
+            "restarts": 0,
+            "last_exit_code": None,
+            "started_at": None,
+            "logs": collections.deque(maxlen=15),
+        }
 
     def _worker():
         while True:
             try:
-                print("[SUPERVISOR] Starting Family Budget Bot & DTEK Bot...")
+                print(f"[SUPERVISOR:{name}] Starting {script_path}...", flush=True)
                 env = os.environ.copy()
-                env["PORT"] = "0"  # Prevent bot.py from conflicting with main HTTP server port
-                proc = subprocess.Popen([sys.executable, bot_script], cwd=family_bots_dir, env=env)
+                env["PORT"] = "0"
+                env["PYTHONUNBUFFERED"] = "1"
+                if extra_env:
+                    env.update(extra_env)
+
+                proc = subprocess.Popen(
+                    [sys.executable, "-u", script_path],
+                    cwd=cwd,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
+                with _BOT_STATE_LOCK:
+                    st = _BOT_STATES[name]
+                    st["running"] = True
+                    st["pid"] = proc.pid
+                    st["started_at"] = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+
+                if proc.stdout is not None:
+                    for raw_line in proc.stdout:
+                        clean = _redact_secrets(raw_line.rstrip())
+                        if clean:
+                            print(f"[{name}] {clean}", flush=True)
+                            with _BOT_STATE_LOCK:
+                                _BOT_STATES[name]["logs"].append(clean[-240:])
+
                 rc = proc.wait()
-                print(f"[SUPERVISOR] Bots process exited with code {rc}. Restarting in 10s...")
+                with _BOT_STATE_LOCK:
+                    st = _BOT_STATES[name]
+                    st["running"] = False
+                    st["pid"] = None
+                    st["last_exit_code"] = rc
+                    st["restarts"] += 1
+                    st["logs"].append(f"Process exited with code {rc}")
+                print(f"[SUPERVISOR:{name}] Exited with code {rc}. Restarting in 10s...", flush=True)
             except Exception as e:
-                print(f"[SUPERVISOR] Error in family bots supervisor: {e}")
+                err_msg = _redact_secrets(str(e))
+                with _BOT_STATE_LOCK:
+                    st = _BOT_STATES[name]
+                    st["running"] = False
+                    st["pid"] = None
+                    st["restarts"] += 1
+                    st["logs"].append(f"Supervisor error: {err_msg}")
+                print(f"[SUPERVISOR:{name}] Error: {err_msg}", flush=True)
             time.sleep(10)
 
-    t = threading.Thread(target=_worker, daemon=True, name="FamilyBotsSupervisor")
+    t = threading.Thread(target=_worker, daemon=True, name=f"Supervisor-{name}")
     t.start()
+
+
+def start_family_bots_daemon():
+    """Starts Family Budget Bot and DTEK Light Bot as independent supervised processes."""
+    family_bots_dir = os.path.join(BASE_DIR, "family_bots")
+    budget_script = os.path.join(family_bots_dir, "bot.py")
+    dtek_dir = os.path.join(family_bots_dir, "dtek_bot")
+    dtek_script = os.path.join(dtek_dir, "bot.py")
+
+    _supervise_bot(
+        "family_budget_bot",
+        budget_script,
+        family_bots_dir,
+        extra_env={"DISABLE_DTEK_COMPANION": "1"},
+    )
+    _supervise_bot(
+        "dtek_bot",
+        dtek_script,
+        dtek_dir,
+    )
+
+
+class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
 
 
 if __name__ == "__main__":
     import party_bot_cloud
     party_bot_cloud.start_cloud_bot_services()
     start_family_bots_daemon()
-    socketserver.TCPServer.allow_reuse_address = True
-    with socketserver.TCPServer(("", PORT), WishlistHandler) as httpd:
-        print(f"Wishlist & Alisa Party Bot & Family Bots server is running at http://localhost:{PORT}")
+    with ThreadedTCPServer(("", PORT), WishlistHandler) as httpd:
+        print(f"Wishlist & Alisa Party Bot & Family Bots server is running at http://localhost:{PORT}", flush=True)
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:
